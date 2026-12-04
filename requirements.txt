@@ -6,3 +6,4 @@ langchain-text-splitters
 pypdf
 scikit-learn
 numpy
+fastembed
