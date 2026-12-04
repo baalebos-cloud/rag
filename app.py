@@ -1,15 +1,14 @@
 import os
 import tempfile
 
-import numpy as np
 import requests
 import streamlit as st
 from dotenv import load_dotenv
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
 
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+from retrieval import HybridIndex, fastembed_embedder
 
 # ---------- Setup ----------
 load_dotenv()
@@ -57,53 +56,70 @@ def ask_gateway(prompt: str) -> str:
     return data["output"]
 
 
+@st.cache_resource(show_spinner="Loading the embedding model (first run only)...")
+def get_embedder():
+    """Load the embedding model once per server. Returns None if it can't load."""
+    try:
+        return fastembed_embedder()
+    except Exception as e:  # e.g. no network to download the model
+        st.warning(f"Semantic search unavailable, using keyword search only: {e}")
+        return None
+
+
 # ---------- Session state ----------
-if "chunks" not in st.session_state:
-    st.session_state.chunks = None
-if "vectorizer" not in st.session_state:
-    st.session_state.vectorizer = None
-if "doc_matrix" not in st.session_state:
-    st.session_state.doc_matrix = None
-if "messages" not in st.session_state:
-    st.session_state.messages = []
+for key, default in {"chunks": None, "index": None, "file_id": None, "messages": []}.items():
+    if key not in st.session_state:
+        st.session_state[key] = default
+
+# ---------- Sidebar: retrieval settings ----------
+with st.sidebar:
+    st.header("Retrieval")
+    method = st.radio(
+        "Search method",
+        options=["hybrid", "dense", "tfidf"],
+        format_func={
+            "hybrid": "Hybrid (keyword + semantic)",
+            "dense": "Semantic (embeddings)",
+            "tfidf": "Keyword (TF-IDF)",
+        }.get,
+    )
+    top_k = st.slider("Chunks to retrieve", 2, 8, 4)
 
 # ---------- Step 1: Upload + process document ----------
 uploaded_file = st.file_uploader("Upload a PDF", type="pdf")
 
-if uploaded_file is not None and st.session_state.chunks is None:
+# Re-index whenever a different file is uploaded (not just the first one).
+if uploaded_file is not None and uploaded_file.file_id != st.session_state.file_id:
     with st.spinner("Reading and indexing your document..."):
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_file:
             tmp_file.write(uploaded_file.read())
             tmp_path = tmp_file.name
+        try:
+            pages = PyPDFLoader(tmp_path).load()
+        finally:
+            os.remove(tmp_path)
 
-        loader = PyPDFLoader(tmp_path)
-        pages = loader.load()
+        splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=150)
+        chunks = [c for c in splitter.split_documents(pages) if c.page_content.strip()]
 
-        splitter = RecursiveCharacterTextSplitter(
-            chunk_size=1000,
-            chunk_overlap=150,
-        )
-        chunks = splitter.split_documents(pages)
-
-        # Build a TF-IDF search index over the chunk texts (no neural
-        # embeddings, no torch — just keyword/term-frequency based search).
-        texts = [c.page_content for c in chunks]
-        vectorizer = TfidfVectorizer(stop_words="english")
-        doc_matrix = vectorizer.fit_transform(texts)
+        if not chunks:
+            st.error("No text found in this PDF. Is it a scanned image?")
+            st.stop()
 
         st.session_state.chunks = chunks
-        st.session_state.vectorizer = vectorizer
-        st.session_state.doc_matrix = doc_matrix
-        os.remove(tmp_path)
+        st.session_state.index = HybridIndex(
+            [c.page_content for c in chunks], embedder=get_embedder()
+        )
+        st.session_state.file_id = uploaded_file.file_id
+        st.session_state.messages = []
 
-    st.success(f"Indexed {len(chunks)} chunks from your document. Ask away!")
+    mode = "keyword + semantic" if st.session_state.index.has_dense else "keyword only"
+    st.success(f"Indexed {len(chunks)} chunks ({mode}). Ask away!")
 
 
-def retrieve_relevant_chunks(question: str, k: int = 4):
-    query_vec = st.session_state.vectorizer.transform([question])
-    scores = cosine_similarity(query_vec, st.session_state.doc_matrix)[0]
-    top_indices = np.argsort(scores)[::-1][:k]
-    return [st.session_state.chunks[i] for i in top_indices]
+def retrieve_relevant_chunks(question: str, k: int, method: str):
+    hits = st.session_state.index.search(question, k=k, method=method)
+    return [(st.session_state.chunks[i], score) for i, score in hits]
 
 
 # ---------- Step 2: Chat interface ----------
@@ -123,9 +139,9 @@ if question:
 
         with st.chat_message("assistant"):
             with st.spinner("Thinking..."):
-                relevant_docs = retrieve_relevant_chunks(question)
+                relevant = retrieve_relevant_chunks(question, top_k, method)
 
-                context = "\n\n---\n\n".join(doc.page_content for doc in relevant_docs)
+                context = "\n\n---\n\n".join(doc.page_content for doc, _ in relevant)
 
                 prompt = (
                     "Answer the question using ONLY the context below. "
@@ -141,10 +157,10 @@ if question:
 
                 st.markdown(answer)
 
-                with st.expander("Show source excerpts used"):
-                    for i, doc in enumerate(relevant_docs, start=1):
+                with st.expander(f"Show source excerpts used ({method})"):
+                    for i, (doc, score) in enumerate(relevant, start=1):
                         page = doc.metadata.get("page", "?")
-                        st.markdown(f"**Excerpt {i} (page {page}):**")
+                        st.markdown(f"**Excerpt {i} (page {page}, score {score:.3f}):**")
                         st.text(doc.page_content[:400] + "...")
 
         st.session_state.messages.append({"role": "assistant", "content": answer})
